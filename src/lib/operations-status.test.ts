@@ -49,6 +49,35 @@ test("manager operations isolate organizations, preserve decisions, and audit ch
   const failAudit=async()=>{await db.exec("create function reject_operation_audit() returns trigger language plpgsql as $$ begin raise exception 'Injected audit failure'; end $$; create trigger reject_operation_audit before insert on audit_logs for each row execute function reject_operation_audit()");};
   const restoreAudit=async()=>{await db.exec("drop trigger reject_operation_audit on audit_logs; drop function reject_operation_audit()");};
 
+  await t.test("operations count all statuses but age only this workspace's outstanding assessments",async()=>{
+    const scope=randomUUID();
+    await db.query("insert into orgs(id,name) values($1,'Queue metrics')",[scope]);
+    const ticket=await make({orgId:scope});
+    const foreign=await assess(await make({orgId:otherOrg}),"pending",otherOrg);
+    await db.query("update jev_assessments set created_at='2026-01-01T00:00:00Z' where id=$1",[foreign]);
+    assert.deepEqual(await getAssessmentOperations(scope),{counts:{},assessments:[],oldestPendingAt:null});
+
+    const failed=await assess(ticket,"failed",scope);
+    await db.query("update jev_assessments set created_at='2026-01-02T00:00:00Z' where id=$1",[failed]);
+    const failedOnly=await getAssessmentOperations(scope);
+    assert.deepEqual(failedOnly.counts,{failed:1});
+    assert.equal(failedOnly.oldestPendingAt,null);
+    assert.deepEqual(failedOnly.assessments.map(row=>row.id),[failed]);
+
+    const ids=[failed];
+    for(const [index,status] of ["pending","running","retryable","not_configured","pending"].entries()){
+      const id=await assess(ticket,status,scope);
+      const createdAt=`2026-01-0${9-index}T00:00:00Z`;
+      await db.query("update jev_assessments set created_at=$1 where id=$2",[createdAt,id]);
+      ids.splice(1,0,id);
+      const operations=await getAssessmentOperations(scope);
+      assert.equal(Date.parse(String(operations.oldestPendingAt)),Date.parse(createdAt));
+      assert.deepEqual(operations.assessments.map(row=>row.id),ids);
+    }
+    assert.deepEqual((await getAssessmentOperations(scope)).counts,
+      {failed:1,pending:2,running:1,retryable:1,not_configured:1});
+  });
+
   await t.test("only failed, retryable, and unconfigured same-workspace assessments can be retried",async()=>{
     assert.equal(await operationsOrgId(),org);
     const ticket=await make();

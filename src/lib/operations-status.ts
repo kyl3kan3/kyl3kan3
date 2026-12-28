@@ -26,18 +26,18 @@ export async function operationsOrgId() {
 export async function getAssessmentOperations(orgId: string) {
   await ensureJevSchema();
   const sql = getSql();
-  const [counts, assessments, age] = await Promise.all([
-    sql`select status,count(*)::int as count from jev_assessments where org_id=${orgId} group by status`,
+  const [counts, assessments] = await Promise.all([
+    sql`select status,count(*)::int as count,
+      min(min(created_at)) filter (where status in ('pending','running','retryable','not_configured')) over ()::text as oldest_pending_at
+      from jev_assessments where org_id=${orgId} group by status`,
     sql`select a.id::text,a.ticket_id::text,t.ticket_number::text,a.kind,a.status,a.attempt_count,
       a.last_error,a.next_retry_at::text,a.updated_at::text
       from jev_assessments a join tickets t on t.id=a.ticket_id
       where a.org_id=${orgId} and a.status in ('pending','running','retryable','failed','not_configured')
       order by case when a.status='failed' then 0 else 1 end,a.created_at limit 50`,
-    sql`select min(created_at)::text as oldest_pending_at from jev_assessments
-      where org_id=${orgId} and status in ('pending','running','retryable','not_configured')`,
   ]);
   return { counts: Object.fromEntries(counts.map((row) => [row.status, Number(row.count)])), assessments,
-    oldestPendingAt: age[0]?.oldest_pending_at ?? null };
+    oldestPendingAt: counts[0]?.oldest_pending_at ?? null };
 }
 
 export async function retryAssessment(orgId: string, assessmentId: string) {
